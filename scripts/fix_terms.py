@@ -30,13 +30,18 @@ which produced these false positives before the rules were tightened:
 
 Everything it declines to touch is reported, not hidden. Run the dry run and
 read it before ever passing --write.
+
+Satellite Raw files (2026-11-27): only the transcript under the frontmatter and
+"## Original Content" heading is rewritten; the head is written back byte for
+byte. A file with no one-minute block header in its body (handouts, kit copies,
+Clova exports, guides) is skipped — its text is an original, not ASR output.
 """
 
 import re
 import sys
 from pathlib import Path
 
-from textnorm import load_aliases, load_glossary, replace_guarded
+from textnorm import load_aliases, load_glossary, replace_guarded, split_raw
 
 REPO = Path(__file__).resolve().parent.parent
 # Block headers, so a reported change can be checked against the audio.
@@ -94,24 +99,28 @@ def main():
     mapping = load_mapping()
     print(f"{len(mapping)} 개 표기 규칙" + ("" if write else "  (모의 실행 — 파일을 바꾸지 않습니다)"))
 
-    totals, declined_totals, changed = {}, {}, 0
+    totals, declined_totals, changed, skipped = {}, {}, 0, 0
     for path in targets(args):
         try:
             original = path.read_text(encoding="utf-8")
         except OSError as e:
             print(f"⚠  {path}: {e}")
             continue
-        new, applied, declined = replace_guarded(original, mapping)
+        head, body = split_raw(original)
+        if not HEADER_RE.search(body):  # not a transcript: an original handout/export/kit
+            skipped += 1
+            continue
+        new, applied, declined = replace_guarded(body, mapping)
         for v, c, at in applied:
-            totals.setdefault((v, c), []).append((path.name, context_at(original, at)))
+            totals.setdefault((v, c), []).append((path.name, context_at(body, at)))
         for v, c, at in declined:
-            declined_totals.setdefault((v, c), []).append((path.name, context_at(original, at)))
-        if new != original:
+            declined_totals.setdefault((v, c), []).append((path.name, context_at(body, at)))
+        if new != body:
             changed += 1
             if write:
-                path.write_text(new, encoding="utf-8")
+                path.write_text(head + new, encoding="utf-8")
 
-    print(f"\n바꿀 파일 {changed} 개")
+    print(f"\n바꿀 파일 {changed} 개 · 전사 아님(블록 헤더 없음) 건너뜀 {skipped} 개")
     if totals:
         print("\n적용:")
         for (v, c), hits in sorted(totals.items(), key=lambda kv: -len(kv[1])):

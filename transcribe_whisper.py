@@ -24,7 +24,7 @@ Usage (mlx-whisper 는 brew python@3.14 에만 있다 — 기본 python3 은 3.1
   python3.14 transcribe_whisper.py --carry-context --seed-glossary <audio>  # 용어 사전을 프롬프트로 심는다(실험용)
   python3.14 transcribe_whisper.py --plan <audio> [audio2 ...]  # course, transcript folder and uploads as JSON lines; audio untouched
 
-출력: <stem>.md (전사문, 형식 불변) + <stem>.review.jsonl (세그먼트별 신뢰도·플래그 사이드카).
+출력: <stem>.md (과목이 잡히면 위성 Raw frontmatter + "## Original Content" + 전사문 — 본문 형식 불변) + <stem>.review.jsonl (세그먼트별 신뢰도·플래그 사이드카).
       사이드카는 전사문 옆이 아니라 레포 data/review/<stem>.review.jsonl 에 쌓는다(미추적).
       사이드카는 한 줄 = 한 세그먼트. flags: low_logprob · maybe_silence · repetitive ·
       term_miss · disagree(2차 디코딩이 1차와 다름 → alt에 2차 결과). 본문은 자동으로 고치지 않는다.
@@ -71,6 +71,9 @@ except ImportError:
 # Raw lecture transcripts are RAW sources → LLM-Wiki satellite vault (main vault = curated markdown only)
 VAULT_ROOT = cfg.path("WHISPER_WIKI_VAULT")
 FILES_ROOT = VAULT_ROOT / "10. Raw Sources"
+# 전사 모델 — 두 transcribe 호출과 Raw frontmatter 의 model/source 가 같은 값을 쓴다.
+WHISPER_REPO = "mlx-community/whisper-large-v3-mlx"
+MOC_SECURITY = VAULT_ROOT / "20. Wiki" / "24. Maps" / "MOC-Security.md"  # 과목별 기본 수집 목적
 
 COURSE_MAP = {
     "네트워크보안": "201.59 네트워크보안",
@@ -151,7 +154,8 @@ def record_run(entry):
 
 # ─── 검토 사이드카 (<stem>.review.jsonl) ──────────────────────────────────────
 # 전사문 .md는 사람과 /lecture-note 용이고, 신뢰도·판정은 이 사이드카에 따로 남긴다.
-# .md 본문 형식은 절대 건드리지 않는다 (하류 스킬이 깨진다).
+# .md 본문(## Original Content 아래) 형식은 절대 건드리지 않는다 (하류 스킬이 깨진다). 위의 frontmatter 는
+# 위성 Raw 규칙 몫이고(scripts/raw_frontmatter.py), 읽는 쪽은 textnorm.read_body / gate.load_tr 로 걷어낸다.
 # 주의(2026-09-21 실측): avg_logprob·no_speech_prob는 세그먼트가 아니라 **30초 디코딩 창** 단위
 # 값이라, 같은 창의 세그먼트는 전부 같은 숫자를 갖는다. 그리고 확신에 찬 오인식
 # ("스택 카나리"→"스택 하나리", avg_logprob -0.08)은 이 값으로는 잡히지 않는다.
@@ -1152,7 +1156,7 @@ def recheck_flagged(input_path, records, entries, language):
                 )
                 second = mlx_whisper.transcribe(
                     str(clip),
-                    path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
+                    path_or_hf_repo=WHISPER_REPO,
                     verbose=False,
                     language=language,
                     condition_on_previous_text=False,
@@ -1317,7 +1321,7 @@ def transcribe_file(
             print(f"🌱 용어 프롬프트: {seed[:60]}…")
         result = mlx_whisper.transcribe(
             str(input_path),
-            path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
+            path_or_hf_repo=WHISPER_REPO,
             verbose=False,
             language=language,
             condition_on_previous_text=carry_context,
@@ -1364,7 +1368,27 @@ def transcribe_file(
         except Exception as e:
             print(f"⚠  표기 치환 생략({e}) — 전사문은 그대로 저장됩니다")
 
-        output_path.write_text(formatted_text, encoding="utf-8")
+        # 위성 Raw frontmatter — 치환 뒤라 치환기는 frontmatter 를 보지 않는다. 과목 미매칭(입력 옆
+        # 저장)은 Raw 가 아니므로 그대로. 여기서 난 예외는 끝난 전사를 잃게 하면 안 된다: 경고만 남기고
+        # 예전처럼 전사문만 쓴다. scripts/ 임포트는 try 안에서 늦게(CLAUDE.local.md).
+        text = formatted_text
+        if course_id:
+            try:
+                import raw_frontmatter
+
+                text = raw_frontmatter.wrap(
+                    course_id,
+                    output_path,
+                    formatted_text,
+                    now=time.strftime("%Y-%m-%dT%H:%M"),
+                    moc_path=MOC_SECURITY,
+                    main_vault=MAIN_VAULT_ROOT,
+                    model=WHISPER_REPO,
+                )
+            except Exception as e:
+                text = formatted_text
+                print(f"⚠  Raw frontmatter 생략({e}) — 전사문만 저장합니다")
+        output_path.write_text(text, encoding="utf-8")
 
         elapsed = time.time() - start_time
         speed_str = (

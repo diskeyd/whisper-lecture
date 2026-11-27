@@ -25,7 +25,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from textnorm import load_glossary
+from textnorm import load_glossary, read_body
 
 REPO = Path(__file__).resolve().parent.parent
 HEADER_RE = re.compile(r"^\*\*(\d{1,2}:\d{2}(?::\d{2})?) - [^*]+\*\*\s*$")
@@ -95,7 +95,7 @@ def apply(blocks, edits):
 
 def post_edit(path, course="", model="sonnet", effort="low", tag="post"):
     path = Path(path)
-    blocks = split_blocks(path.read_text(encoding="utf-8"))
+    blocks = split_blocks(read_body(path))  # a vault Raw's frontmatter never reaches the model
     terms = sorted({c for c, _ in load_glossary(REPO / "glossary" / "terms.tsv", course or None)})
     rules = RULES.format(course=course or "(unknown)", terms=", ".join(terms))
     rows = []

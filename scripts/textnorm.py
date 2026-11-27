@@ -23,10 +23,30 @@ TIMESTAMP_RE = re.compile(
 # They are commentary, not speech, so they must not be measured as characters.
 NOTE_RE = re.compile(r"<[^<>\n]*>")
 
+# A satellite-vault Raw transcript (2026-11-27) starts with a YAML frontmatter and a
+# "## Original Content" heading; the verbatim transcript follows. An agent-written upper
+# section between the two (Clova files) goes with the head. Same pattern as the
+# lecture-note gate's RAW_HEAD. Files without a leading "---" (data/gold, data/hyp, the
+# shipped 26-1/26-2 transcripts before migration) have no head.
+RAW_HEAD_RE = re.compile(
+    r"\A---\n.*?\n---\n(?:.*?^## Original Content[^\n]*\n\n?)?", re.DOTALL | re.MULTILINE
+)
+
+
+def split_raw(text):
+    """→ (head, body): the frontmatter + heading block ("" if none) and the transcript."""
+    m = RAW_HEAD_RE.match(text)
+    return (m.group(0), text[m.end():]) if m else ("", text)
+
+
+def read_body(path):
+    """Read a transcript .md without its satellite Raw frontmatter (a no-op on bare files)."""
+    return split_raw(Path(path).read_text(encoding="utf-8"))[1]
+
 
 def load_body(path):
     """Read a transcript .md without timestamp marks or <...> corrector notes."""
-    text = Path(path).read_text(encoding="utf-8")
+    text = read_body(path)
     return NOTE_RE.sub(" ", TIMESTAMP_RE.sub(" ", text))
 
 
@@ -58,7 +78,7 @@ HEADER_RE = re.compile(r"^\*\*(\d{1,2}):(\d{2})(?::(\d{2}))? - ")
 def blocks(path):
     """→ [(timestamp label, text), ...] — the text of each one-minute block."""
     out, stamp, buf = [], "0:00", []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in read_body(path).splitlines():
         m = HEADER_RE.match(line.strip())
         if m:
             if buf:
