@@ -36,7 +36,7 @@
 | 환경변수 | `config.toml` 키 | 쓰임 |
 |---|---|---|
 | `WHISPER_VAULT` | `vault` | 메인 볼트. `30. Permanent Notes/` 의 Subject 노트에서 과목별 NotebookLM 노트북 id 를 읽습니다 |
-| `WHISPER_WIKI_VAULT` | `wiki_vault` | 전사문을 쌓는 볼트. `10. Raw Sources/<과목 ID>/` 아래에 저장합니다 (`scripts/slice_transcript.py` 도 여기서 읽습니다) |
+| `WHISPER_WIKI_VAULT` | `wiki_vault` | 전사문을 쌓는 볼트. `10. Raw Sources/<과목 ID>/` 아래에 저장합니다 (`scripts/slice_transcript.py` 도 여기서 읽습니다). 과목이 맞으면 전사문 앞에 raw-source frontmatter와 `## Original Content` 머리(`scripts/raw_frontmatter.py`, 볼트 검사 훅을 통과하는 형식)를 붙입니다. 수집 목적은 위성 `MOC-Security` 과목 표에서 읽습니다 |
 | `WHISPER_DRIVE_FOLDER_ID` | `drive_folder_id` | 녹음을 올릴 Drive 폴더 id. 업로드하는 실행에만 필요합니다 |
 
 측정 도구(`cer.py`, `term_error.py` 등)와 테스트는 설정 없이 돕니다. 전사 스크립트는 값이 필요한 자리에서
@@ -80,7 +80,7 @@
 - **누락률** — 정답본 어절 중 가설에 대응이 없는 비율 (빠른 발화 누락). 붙어서 나온 어절도 누락으로
   세므로 **상한값**입니다
 
-정답본·가설 모두 `textnorm.load_body` 가 `**m:ss - m:ss**` 블록 머리와 `<…>` 교정 메모를 걷어 낸 뒤 잽니다.
+정답본·가설 모두 `textnorm.load_body` 가 앞의 frontmatter(`read_body`), `**m:ss - m:ss**` 블록 머리, `<…>` 교정 메모를 걷어 낸 뒤 잽니다.
 
 ## 절차
 
