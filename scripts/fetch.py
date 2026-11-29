@@ -7,8 +7,9 @@ The stem must not contain any course keyword from transcribe_whisper.py's
 COURSE_MAP: a matching filename routes that script's output into the vault and
 would overwrite the shipped transcript we are trying to measure. Checked here.
 
-gws refuses an --output path outside its working directory, so the call runs
-with cwd=data/raw and a bare filename.
+Drive calls go through gwscli (the official Google Workspace CLI). Its search
+returns `title`/`fileSize`; search_files() maps them back to `name`/`size` so the
+manifest keeps its old shape.
 """
 
 import json
@@ -30,33 +31,65 @@ COURSE_KEYWORDS = [
 ]
 
 
-def gws(args, cwd=None):
+def gwscli(args):
+    # stdin closed: gwscli waits on stdin for approval on sensitive actions, and no one answers here.
     r = subprocess.run(
-        ["gws", *args], cwd=cwd, capture_output=True, text=True, timeout=1800, check=False
+        ["gwscli", *args], capture_output=True, text=True, timeout=1800, check=False,
+        stdin=subprocess.DEVNULL,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"gws failed: {r.stderr.strip()[:300]}")
+        raise RuntimeError(f"gwscli failed: {(r.stderr or r.stdout).strip()[:300]}")
     return r.stdout
+
+
+def search_files(query):
+    """Every Drive file matching a gwscli query, as {id, name, size} dicts."""
+    out, token = [], None
+    while True:
+        args = ["drive", "search_files", "--query", query, "--pageSize", "100",
+                "--excludeContentSnippets"]
+        if token:
+            args += ["--pageToken", token]
+        data = json.loads(gwscli(args))
+        out += [{"id": f["id"], "name": f.get("title", ""), "size": f.get("fileSize")}
+                for f in data.get("files", [])]
+        token = data.get("nextPageToken")
+        if not token:
+            return out
+
+
+def drive_download(file_id, dest):
+    """Write a Drive file's bytes to dest (any absolute path; gwscli has no cwd limit)."""
+    gwscli(["drive", "download_file_content", "--fileId", file_id,
+            "--destinationPath", str(Path(dest).resolve())])
 
 
 def nfc(s):
     return unicodedata.normalize("NFC", s)
 
 
-def find_file(folder_id, name):
-    """Locate a file by name inside one folder. Names come back NFD or NFC."""
-    params = json.dumps(
-        {
-            "q": f"'{folder_id}' in parents and trashed=false",
-            "fields": "files(id,name,size)",
-            "pageSize": 1000,
-        }
+def title_clause(name):
+    """`title = …` for both NFC and NFD spellings — Drive matches titles byte-exact.
+
+    Shared with transcribe_whisper.drive_existing_id, which imports it from here.
+    This module stays stdlib-only so that import never pulls in mlx-whisper.
+    """
+    forms = dict.fromkeys(unicodedata.normalize(f, name) for f in ("NFC", "NFD"))
+    return " or ".join(
+        "title = '{}'".format(v.replace("\\", "\\\\").replace("'", "\\'")) for v in forms
     )
-    files = json.loads(gws(["drive", "files", "list", "--params", params, "--format", "json"]))
-    wanted = nfc(name)
-    for f in files.get("files", []):
-        if nfc(f["name"]) == wanted:
-            return f
+
+
+def folder_title_query(folder_id, name):
+    """Search query for one exact file name (either spelling) directly inside a folder."""
+    return f"parentId = '{folder_id}' and ({title_clause(name)}) and trashed = false"
+
+
+def find_file(folder_id, name):
+    """Locate a file by name inside one folder. The query already matches the exact title."""
+    files = search_files(folder_title_query(folder_id, name))
+    if files:
+        return files[0]
     raise SystemExit(f"not found in {folder_id}: {name}")
 
 
@@ -89,15 +122,14 @@ def partial_path(out):
 def download(meta, out):
     """Fetch to a temp name and move it into place only once it is whole.
 
-    gws raises on a non-zero exit but leaves what it already wrote, and Ctrl-C
-    does the same. The caller then sees the file exists, prints "already
-    downloaded", and every later run silently measures a truncated recording.
+    A failed or interrupted download (non-zero exit, Ctrl-C) can leave what was
+    already written. The caller would then see the file exists, print "already
+    downloaded", and every later run would silently measure a truncated recording.
     """
     tmp = partial_path(out)
     tmp.unlink(missing_ok=True)
-    params = json.dumps({"fileId": meta["id"], "alt": "media"})
     try:
-        gws(["drive", "files", "get", "--params", params, "-o", tmp.name], cwd=RAW)
+        drive_download(meta["id"], tmp)
         want = int(meta.get("size") or 0)
         got = tmp.stat().st_size
         if want and got != want:

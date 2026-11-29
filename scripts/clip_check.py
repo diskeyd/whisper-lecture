@@ -22,7 +22,6 @@ are replaced.
 """
 
 import difflib
-import json
 import re
 import subprocess
 import sys
@@ -31,7 +30,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # transcribe_whisper.py
-from fetch import gws
+from fetch import download as fetch_download
+from fetch import search_files
 from make_excerpt import cut
 from slice_transcript import MIN_RATIO, covered, find_in_vault, locate
 from textnorm import blocks, normalize
@@ -249,10 +249,7 @@ def drive_candidates(date):
     current semester only, and four of these clips come from the spring term,
     which sits in a different folder.
     """
-    params = json.dumps({"q": f"name contains '{date}' and trashed=false",
-                         "fields": "files(id,name,size)", "pageSize": 100})
-    out = gws(["drive", "files", "list", "--params", params, "--format", "json"])
-    return [f for f in json.loads(out).get("files", [])
+    return [f for f in search_files(f"title contains '{date}' and trashed = false")
             if Path(nfc(f["name"])).suffix.lower() in AUDIO_SUFFIXES]
 
 
@@ -283,11 +280,11 @@ def drive_match(files, source):
 
 
 def download(meta, dest):
+    # fetch.download writes to a hidden temp name and checks the size before moving
+    # it into place, so an interrupted run never leaves a truncated recording here.
     if dest.exists():
         return dest
-    params = json.dumps({"fileId": meta["id"], "alt": "media"})
-    gws(["drive", "files", "get", "--params", params, "-o", dest.name], cwd=dest.parent)
-    return dest
+    return fetch_download(meta, dest)
 
 
 def window_segments(src, start, length, work):

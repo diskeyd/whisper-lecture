@@ -47,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 import whisper_config as cfg  # noqa: E402
+from fetch import folder_title_query  # noqa: E402  (scripts/fetch.py — stdlib only)
 
 if __name__ == "__main__" and "--plan" in sys.argv[1:]:
     # --plan never transcribes, and importing mlx initialises Metal (slow, and fails without
@@ -362,22 +363,41 @@ def send_notification(title, message):
 
 def run_cli(cmd, timeout):
     """외부 CLI를 실행하고 (성공여부, stdout, 실패사유)를 돌려줍니다."""
+    # stdin을 닫는다 — gwscli는 민감한 동작에서 stdin으로 승인을 기다리는데, 스크립트에서는
+    # 아무도 답하지 않아 timeout까지 멈춘다. 닫아 두면 바로 실패로 돌아온다.
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL
+        )
     except FileNotFoundError:
         return False, "", f"'{cmd[0]}' 명령을 찾을 수 없습니다"
     except subprocess.TimeoutExpired:
         return False, "", f"{timeout}초 안에 끝나지 않았습니다"
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip().splitlines()
-        return False, proc.stdout, tail[-1][:200] if tail else f"exit {proc.returncode}"
+        return False, proc.stdout, cli_error_text(proc.stderr or proc.stdout, proc.returncode)
     return True, proc.stdout, ""
+
+
+def cli_error_text(text, returncode):
+    """실패 출력에서 사유 한 줄을 뽑습니다.
+
+    gwscli는 `{"content": [{"text": "Entity not found."}], "isError": true}` 같은
+    여러 줄 JSON을 stderr로 내므로, 마지막 줄(`}`)이 아니라 content의 text를 씁니다.
+    """
+    data = parse_json_output(text) or {}
+    content = data.get("content")
+    if isinstance(content, list):
+        texts = [c["text"] for c in content if isinstance(c, dict) and c.get("text")]
+        if texts:
+            return " ".join(texts)[:200]
+    tail = (text or "").strip().splitlines()
+    return tail[-1][:200] if tail else f"exit {returncode}"
 
 
 def parse_json_output(out):
     """CLI stdout에서 JSON 객체만 뽑습니다.
 
-    gws는 앞에 'Using keyring backend: …', notebooklm은 진행 로그를 섞어 내보내므로
+    notebooklm은 진행 로그를 섞어 내보내므로
     '{'마다 파싱을 시도합니다. json.loads와 달리 raw_decode는 JSON 뒤에 로그가 더
     붙어도 성공하고, 로그 줄에 끼어든 짧은 조각 대신 가장 긴 객체를 고릅니다.
     """
@@ -423,6 +443,9 @@ AUTH_ERROR_HINTS = (
     "expired or revoked",
     "authentication failed",
     "auth failed",
+    "no valid refresh token",  # gwscli 바이너리 문구
+    "no oauth client credentials",  # gwscli 바이너리 문구 (auth setup 전)
+    "insufficient authentication scopes",  # Google API 응답 (gwscli 가이드 문제 해결 표)
     "failed to get token",
     "unauthorized",
     "not logged in",
@@ -432,11 +455,8 @@ AUTH_ERROR_HINTS = (
 HTTP_401 = re.compile(r"(?<![\d.])401(?![\d.])")
 # 5xx 는 Google 쪽 일시 오류(2026-09-23 502) — 같은 요청을 다시 보내면 대개 된다
 HTTP_5XX = re.compile(r"(?<![\d.])5\d\d(?![\d.])")
-# 로그인 화면에서 권한을 일부만 고르면 기존 권한이 그걸로 통째로 바뀐다 → 지금 쓰는 5종을 명시
-GWS_SCOPES = ",".join(
-    f"https://www.googleapis.com/auth/{s}"
-    for s in ("drive", "calendar", "documents", "gmail.readonly", "spreadsheets")
-)
+# gwscli 로그인은 증분이라 기존 권한을 덮어쓰지 않는다 → 이 스크립트에 필요한 drive만 요청
+GWSCLI_LOGIN = ["gwscli", "auth", "login", "drive"]
 
 
 def looks_like_auth_error(message):
@@ -447,9 +467,15 @@ def looks_like_auth_error(message):
 
 def auth_is_valid(tool):
     """지금 이 도구로 API를 부를 수 있는 상태인지 확인합니다."""
-    if tool == "gws":
-        ok, out, _ = run_cli(["gws", "auth", "status"], 120)
-        return bool(ok and (parse_json_output(out) or {}).get("token_valid"))
+    if tool == "gwscli":
+        # `gwscli auth status`는 JSON이 아니라 스코프 목록만 낸다 → 실제 호출 한 번으로 판정.
+        # 파일이 0개면 응답에 `files` 키가 빠질 수 있어 키 대신 "성공한 JSON 응답"을 본다.
+        ok, out, _ = run_cli(
+            ["gwscli", "drive", "list_recent_files", "--pageSize", "1", "--excludeContentSnippets"],
+            120,
+        )
+        data = parse_json_output(out) if ok else None
+        return isinstance(data, dict) and not data.get("isError")
     ok, out, _ = run_cli(
         ["notebooklm", "auth", "check", "--json", "--test", "--passive"], 180
     )
@@ -464,11 +490,7 @@ def relogin(tool, message):
     """
     if not looks_like_auth_error(message):
         return False
-    login_cmd = (
-        ["gws", "auth", "login", "--scopes", GWS_SCOPES]
-        if tool == "gws"
-        else ["notebooklm", "login"]
-    )
+    login_cmd = GWSCLI_LOGIN if tool == "gwscli" else ["notebooklm", "login"]
     joined = " ".join(login_cmd)
     if not sys.stdin.isatty():
         print(f"   ↳ {tool} 로그인이 풀렸습니다 — `{joined}` 후 --upload-only로 재시도")
@@ -503,28 +525,14 @@ def same_filename(a, b):
 
 def drive_existing_id(name):
     """Drive 강의녹음 폴더에 같은 이름의 파일이 이미 있으면 그 id를 돌려줍니다."""
-    # Drive의 name 검색은 문자열 완전일치라 NFC/NFD가 다르면 못 찾는다 → 두 형태 모두 질의
-    variants = []
-    for form in ("NFC", "NFD"):
-        v = unicodedata.normalize(form, name)
-        if v not in variants:
-            variants.append(v)
-    name_clause = " or ".join(
-        "name = '{}'".format(v.replace("\\", "\\\\").replace("'", "\\'"))
-        for v in variants
-    )
-    params = json.dumps(
-        {
-            "q": (
-                f"({name_clause}) and '{DRIVE_FOLDER_ID}' in parents "
-                "and trashed = false"
-            ),
-            "fields": "files(id,name)",
-        },
-        ensure_ascii=False,
-    )
+    # Drive의 title 검색은 문자열 완전일치라 NFC/NFD가 다르면 못 찾는다 → 두 형태 모두 질의
+    query = folder_title_query(DRIVE_FOLDER_ID, name)
     ok, out, _ = run_cli(
-        ["gws", "drive", "files", "list", "--params", params], DRIVE_TIMEOUT
+        [
+            "gwscli", "drive", "search_files",
+            "--query", query, "--pageSize", "5", "--excludeContentSnippets",
+        ],
+        DRIVE_TIMEOUT,
     )
     if not ok:
         return None  # 조회 실패는 '없음'으로 보고 업로드를 진행한다
@@ -541,41 +549,31 @@ def upload_to_drive(path, retry=True):
     if existing:
         return existing, "이미 있음"
 
+    # 변환 끄기: 안 끄면 지원 형식은 Google 문서형으로 바뀐다. 오디오는 원본 그대로 둔다.
+    mime = AUDIO_MIME.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0]
     ok, out, err = run_cli(
         [
-            "gws",
-            "drive",
-            "+upload",
-            str(path),
-            "--parent",
-            DRIVE_FOLDER_ID,
-            "--format",
-            "json",
+            "gwscli", "drive", "create_file",
+            "--filePath", str(path),
+            "--title", path.name,
+            "--parentId", DRIVE_FOLDER_ID,
+            "--contentMimeType", mime or "application/octet-stream",
+            "--disableConversionToGoogleType",
         ],
         DRIVE_TIMEOUT,
     )
-    data = parse_json_output(out) or {}
-    code = ""
-    if isinstance(data.get("error"), dict):
-        # gws 는 message 가 빈 오류 JSON 을 낼 때가 있다. 예전에는 그 빈 값이 stderr 의
-        # `error[...]` 줄을 덮어써서 사유가 공란으로 찍혔다(2026-09-22·23 두 번).
-        e = data["error"]
-        code = str(e.get("code") or "")
-        stderr_line = err if err.startswith("error") else ""  # `error[api]: …` 줄
-        err = str(e.get("message") or e.get("reason") or stderr_line or e.get("code") or err)[:200]
-        ok = False
     if not ok:
         # 일시 오류면 한 번만 다시 올린다. 실제로는 올라갔는데 5xx 가 온 경우는
         # 재시도 첫머리의 drive_existing_id 가 잡아서 두 번 올리지 않는다
-        if retry and HTTP_5XX.search(f"{code} {err}"):
-            print(f"   ↳ Drive 일시 오류({code or err}) — 10초 뒤 한 번 더 시도")
+        if retry and HTTP_5XX.search(err):
+            print(f"   ↳ Drive 일시 오류({err}) — 10초 뒤 한 번 더 시도")
             time.sleep(10)
             return upload_to_drive(path, retry=False)
         # 토큰 만료라면 로그인만 다시 하고 업로드부터 이어간다 (전사는 재실행하지 않음)
-        if retry and relogin("gws", err):
+        if retry and relogin("gwscli", err):
             return upload_to_drive(path, retry=False)
-        return None, err or "gws 가 사유 없이 실패"
-    file_id = data.get("id") or (data.get("file") or {}).get("id")
+        return None, err or "gwscli 가 사유 없이 실패"
+    file_id = (parse_json_output(out) or {}).get("id")
     return (file_id, "업로드") if file_id else (None, "응답에 파일 id가 없습니다")
 
 
@@ -1529,7 +1527,7 @@ def main():
         print(cfg.missing_message("WHISPER_VAULT"))
         sys.exit(1)
 
-    # ffmpeg, ffprobe는 전사에만 필요 (업로드용 gws/notebooklm은 선택 — 없으면 그 단계만 실패로 보고)
+    # ffmpeg, ffprobe는 전사에만 필요 (업로드용 gwscli/notebooklm은 선택 — 없으면 그 단계만 실패로 보고)
     if not flags["--upload-only"]:
         check_dependencies()
     if not flags["--no-upload"]:
@@ -1538,7 +1536,7 @@ def main():
                 "⚠️  WHISPER_DRIVE_FOLDER_ID 없음 — Drive 업로드는 실패로 기록되고 원본은 삭제되지 않습니다 "
                 "(환경변수 또는 local/config.toml, config.example.toml 참고)."
             )
-        for tool in ["gws", "notebooklm"]:
+        for tool in ["gwscli", "notebooklm"]:
             if not shutil.which(tool):
                 print(
                     f"⚠️  '{tool}' 없음 — 해당 업로드는 실패로 기록되고 원본은 삭제되지 않습니다."

@@ -22,11 +22,10 @@ def test_a_short_download_leaves_nothing_behind(tmp_path, monkeypatch):
     out = tmp_path / "s1-261.m4a"
     monkeypatch.setattr(fetch, "RAW", tmp_path)
 
-    def truncated(args, cwd=None):
+    def truncated(file_id, dest):
         fetch.partial_path(out).write_bytes(b"only the first bytes")
-        return ""
 
-    monkeypatch.setattr(fetch, "gws", truncated)
+    monkeypatch.setattr(fetch, "drive_download", truncated)
     try:
         fetch.download({"id": "x", "size": "9999"}, out)
     except RuntimeError as e:
@@ -42,7 +41,7 @@ def test_a_complete_download_moves_into_place(tmp_path, monkeypatch):
     monkeypatch.setattr(fetch, "RAW", tmp_path)
     payload = b"0123456789"
     monkeypatch.setattr(
-        fetch, "gws", lambda args, cwd=None: fetch.partial_path(out).write_bytes(payload)
+        fetch, "drive_download", lambda file_id, dest: fetch.partial_path(out).write_bytes(payload)
     )
     fetch.download({"id": "x", "size": str(len(payload))}, out)
     assert out.read_bytes() == payload
