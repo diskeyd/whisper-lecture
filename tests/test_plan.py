@@ -72,6 +72,7 @@ def test_plan_mode_never_imports_mlx(tmp_path):
     poison = tmp_path / "poison"
     poison.mkdir()
     (poison / "mlx_whisper.py").write_text("raise RuntimeError('mlx imported')\n")
+    (tmp_path / "talk.m4a").write_bytes(b"")
     out = subprocess.run(
         [sys.executable, str(ROOT / "transcribe_whisper.py"), "--plan", str(tmp_path / "talk.m4a")],
         env={**os.environ, "PYTHONPATH": str(poison)},
@@ -82,3 +83,13 @@ def test_plan_mode_never_imports_mlx(tmp_path):
     ).stdout
     (row,) = [json.loads(line) for line in out.splitlines()]
     assert row["course"] is None and row["notebook"] is False and out.isascii()
+
+
+def test_plan_mode_refuses_missing_recording(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "transcribe_whisper.py"), "--plan", str(tmp_path / "없음.m4a")],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    assert proc.returncode == 2 and proc.stdout == "" and "녹음 파일 없음" in proc.stderr

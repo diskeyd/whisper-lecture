@@ -1505,6 +1505,11 @@ def main():
             flags[flag] = True
     args = [a for a in args if a not in flags]
     if flags["--plan"]:
+        # A plan for a recording that is not there would pass now and fail only at the real run.
+        missing = [a for a in args if not Path(a).is_file()]
+        if missing or not args:
+            print(f"Error: 녹음 파일 없음: {', '.join(missing) or '(인자 없음)'}", file=sys.stderr)
+            sys.exit(2)
         # One JSON line per transcript (plan_rows); ASCII so a caller's locale cannot garble names.
         for row in plan_rows(args, no_merge=flags["--no-merge"]):
             print(json.dumps(row, ensure_ascii=True))
